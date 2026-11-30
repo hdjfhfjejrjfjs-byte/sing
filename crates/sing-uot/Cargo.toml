@@ -1,0 +1,13 @@
+[package]
+name = "sing-uot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Async UDP-over-TCP (UoT v1 and v2) protocol codec, client, and server for sing"
+
+[dependencies]
+async-trait.workspace = true
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+tokio.workspace = true

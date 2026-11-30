@@ -1,0 +1,10 @@
+[package]
+name = "sing-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "LOUDS succinct domain/AdGuard matchers and IPv4/IPv6 range sets for sing"
+
+[dependencies]
+sing-core = { path = "../sing-core" }

@@ -1,0 +1,16 @@
+[package]
+name = "sing-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform socket options, interface binding, fwmark, Android VpnService protect hooks, and SystemDialer"
+
+[dependencies]
+async-trait.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+socket2.workspace = true
+tokio.workspace = true

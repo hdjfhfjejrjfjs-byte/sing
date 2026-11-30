@@ -1,0 +1,14 @@
+[package]
+name = "sing-ntp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Async RFC 5905 SNTP v4 client and clock offset service for sing"
+
+[dependencies]
+parking_lot.workspace = true
+rand.workspace = true
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+tokio.workspace = true

@@ -1,15 +1,16 @@
-fmt:
-	@golangci-lint fmt
+.PHONY: build test clippy fmt clean
 
-lint:
-	GOOS=linux golangci-lint run
-	GOOS=android golangci-lint run
-	GOOS=windows golangci-lint run
-	GOOS=darwin golangci-lint run
-	GOOS=freebsd golangci-lint run
-
-lint_install:
-	go install -v github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest
+build:
+	cargo build --workspace --release
 
 test:
-	go test ./...
+	cargo test --workspace
+
+clippy:
+	cargo clippy --workspace --all-targets -- -D warnings
+
+fmt:
+	cargo fmt --all -- --check
+
+clean:
+	cargo clean

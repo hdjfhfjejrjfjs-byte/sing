@@ -1,0 +1,13 @@
+[package]
+name = "sing-socks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Async SOCKS4, SOCKS4a, and SOCKS5 (TCP CONNECT, BIND, UDP ASSOCIATE) client and server for sing"
+
+[dependencies]
+async-trait.workspace = true
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+tokio.workspace = true

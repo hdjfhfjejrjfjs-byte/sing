@@ -1,0 +1,24 @@
+[package]
+name = "sing-tls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Unified sing-tls contract with rustls(ring) and rama-boring(BoringSSL uTLS) dual engines"
+
+[dependencies]
+async-trait.workspace = true
+rama-boring.workspace = true
+rama-boring-tokio.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+sha2.workspace = true
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+tokio.workspace = true
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true

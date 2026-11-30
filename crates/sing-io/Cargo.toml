@@ -1,0 +1,13 @@
+[package]
+name = "sing-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Tokio async stream, packet conn, Happy Eyeballs dialer, UDP NAT, and relay primitives for sing"
+
+[dependencies]
+async-trait.workspace = true
+parking_lot.workspace = true
+sing-core = { path = "../sing-core" }
+tokio.workspace = true
