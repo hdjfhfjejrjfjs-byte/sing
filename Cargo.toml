@@ -18,7 +18,6 @@ version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/hdjfhfjejrjfjs-byte/sing"
-rust-version = "1.80"
 
 [workspace.dependencies]
 async-trait = "0.1"
@@ -39,7 +38,6 @@ serde_json = "1"
 sha2 = "0.10"
 socket2 = { version = "0.5", features = ["all"] }
 subtle = "2"
-thiserror = "2"
 tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time", "macros"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util = { version = "0.7", features = ["rt"] }

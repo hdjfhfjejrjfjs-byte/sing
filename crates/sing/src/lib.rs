@@ -36,9 +36,9 @@ pub use sing_core::{
 };
 pub use sing_domain::{AdGuardMatcher, DomainMatcher, IpSet, SuccinctSet};
 pub use sing_io::{
-    copy_bidirectional_relay, dial_parallel, ArcPacketConn, AsyncPacketConn, AsyncStream,
-    BoxStream, CachedPacketConn, CachedStream, CounterStream, Dialer, NetworkProtocol,
-    TimeoutPacketConn, UdpNatService,
+    copy_bidirectional_relay, dial_parallel, dial_serial, err_packet_too_big, is_packet_too_big,
+    listen_serial, ArcPacketConn, AsyncPacketConn, AsyncStream, BoxStream, CachedPacketConn,
+    CachedStream, CounterStream, Dialer, NetworkProtocol, TimeoutPacketConn, UdpNatService,
 };
 pub use sing_tls::{
     AsyncTlsStream, BoxTlsStream, TlsClientConnector, TlsClientOptions, TlsConnectionState,

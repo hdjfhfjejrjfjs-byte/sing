@@ -5,7 +5,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use sing_core::{
@@ -94,11 +94,13 @@ pub fn decode_socks5_udp_packet(packet: &mut PacketBuf) -> io::Result<Socksaddr>
 }
 
 /// SOCKS5 `UDP ASSOCIATE` datagram wrapper (`socks.AssociatePacketConn` parity,
-/// including control-TCP lifecycle tie `7b34440` and allowed peer IP filtering `eabb991`).
+/// including control-TCP lifecycle tie `7b34440`, client peer IP filtering `eabb991`,
+/// and server any-host + dynamic peer tracking `a051ea3` / `55ae095`).
 pub struct AssociatePacketConn {
     udp: ArcPacketConn,
-    relay_addr: Socksaddr,
+    relay_addr: RwLock<Socksaddr>,
     allowed_peer_ip: Option<IpAddr>,
+    update_peer_on_read: bool,
     closed: Arc<AtomicBool>,
     cancel: CancelToken,
 }
@@ -107,8 +109,24 @@ impl AssociatePacketConn {
     pub fn new(
         udp: ArcPacketConn,
         relay_addr: Socksaddr,
+        control_stream: BoxStream,
+        allowed_peer_ip: Option<IpAddr>,
+    ) -> Arc<Self> {
+        Self::build(udp, relay_addr, control_stream, allowed_peer_ip, false)
+    }
+
+    /// Server-side UDP associate wrapper (`a051ea3` & `55ae095`): accepts datagrams from any host
+    /// and updates the return peer endpoint dynamically on each incoming datagram.
+    pub fn new_server(udp: ArcPacketConn, control_stream: BoxStream) -> Arc<Self> {
+        Self::build(udp, Socksaddr::empty(), control_stream, None, true)
+    }
+
+    fn build(
+        udp: ArcPacketConn,
+        relay_addr: Socksaddr,
         mut control_stream: BoxStream,
         allowed_peer_ip: Option<IpAddr>,
+        update_peer_on_read: bool,
     ) -> Arc<Self> {
         let closed = Arc::new(AtomicBool::new(false));
         let cancel = CancelToken::new();
@@ -132,8 +150,9 @@ impl AssociatePacketConn {
 
         Arc::new(Self {
             udp,
-            relay_addr,
+            relay_addr: RwLock::new(relay_addr),
             allowed_peer_ip,
+            update_peer_on_read,
             closed,
             cancel,
         })
@@ -152,7 +171,7 @@ impl AsyncPacketConn for AssociatePacketConn {
             }
             let mut raw = PacketBuf::with_size(65535);
             let from = self.udp.read_packet(&mut raw).await?;
-            // Drop datagrams injected by unauthorized hosts (`eabb991`)!
+            // Client-side: drop datagrams injected by unauthorized hosts (`eabb991`).
             if let Some(expected_ip) = self.allowed_peer_ip {
                 if from.ip() != Some(expected_ip) {
                     continue;
@@ -161,6 +180,9 @@ impl AsyncPacketConn for AssociatePacketConn {
             let Ok(dst) = decode_socks5_udp_packet(&mut raw) else {
                 continue;
             };
+            if self.update_peer_on_read {
+                *self.relay_addr.write().unwrap() = from;
+            }
             if buf.free_len() < raw.len() {
                 return Err(io::Error::new(io::ErrorKind::WriteZero, "short buffer"));
             }
@@ -176,8 +198,15 @@ impl AsyncPacketConn for AssociatePacketConn {
                 "socks5 udp association closed",
             ));
         }
+        let target_peer = self.relay_addr.read().unwrap().clone();
+        if !target_peer.is_valid() || target_peer.port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "socks5 udp peer address not yet learned",
+            ));
+        }
         let encoded = encode_socks5_udp_packet(packet, destination)?;
-        self.udp.write_packet(encoded, &self.relay_addr).await
+        self.udp.write_packet(encoded, &target_peer).await
     }
 
     fn local_addr(&self) -> io::Result<Socksaddr> {
@@ -720,5 +749,33 @@ mod tests {
         let decoded_dst = decode_socks5_udp_packet(&mut encoded).unwrap();
         assert_eq!(decoded_dst, dst);
         assert_eq!(encoded.bytes(), b"dns-query");
+    }
+
+    #[tokio::test]
+    async fn test_socks5_server_associate_accepts_any_host_and_tracks_peer() {
+        let server_udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let server_addr = Socksaddr::from_socket_addr(server_udp.local_addr().unwrap());
+        let client_udp = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (_ctrl_client, ctrl_server) = tokio::io::duplex(64);
+
+        let assoc = AssociatePacketConn::new_server(server_udp, Box::new(ctrl_server));
+        let target = Socksaddr::parse("8.8.8.8:53");
+        let pkt = encode_socks5_udp_packet(PacketBuf::from(&b"hello"[..]), &target).unwrap();
+        client_udp.write_packet(pkt, &server_addr).await.unwrap();
+
+        let mut recv = PacketBuf::with_size(256);
+        let dst = assoc.read_packet(&mut recv).await.unwrap();
+        assert_eq!(dst, target);
+        assert_eq!(recv.bytes(), b"hello");
+
+        assoc
+            .write_packet(PacketBuf::from(&b"world"[..]), &target)
+            .await
+            .unwrap();
+        let mut client_recv = PacketBuf::with_size(256);
+        let _from = client_udp.read_packet(&mut client_recv).await.unwrap();
+        let reply_src = decode_socks5_udp_packet(&mut client_recv).unwrap();
+        assert_eq!(reply_src, target);
+        assert_eq!(client_recv.bytes(), b"world");
     }
 }

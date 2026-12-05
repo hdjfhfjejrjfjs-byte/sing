@@ -11,6 +11,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MAX_HEADER_LINE: usize = 8192;
 const MAX_HEADER_COUNT: usize = 128;
+/// Maximum cumulative HTTP request header size (`http.DefaultMaxHeaderBytes` = 1 MiB, `df90200`).
+pub const DEFAULT_MAX_HEADER_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Debug, Default)]
 pub struct HttpProxyClientOptions {
@@ -143,8 +145,25 @@ pub async fn server_accept_http_proxy(
     stream: BoxStream,
     authenticator: Option<&Authenticator>,
 ) -> io::Result<AcceptedHttpProxyRequest> {
+    server_accept_http_proxy_with_limit(stream, authenticator, DEFAULT_MAX_HEADER_BYTES).await
+}
+
+/// Server-side HTTP proxy request acceptor with configurable cumulative header limit (`df90200`).
+pub async fn server_accept_http_proxy_with_limit(
+    stream: BoxStream,
+    authenticator: Option<&Authenticator>,
+    max_header_bytes: usize,
+) -> io::Result<AcceptedHttpProxyRequest> {
     let mut reader = BufReader::new(stream);
-    let request_line = read_crlf_line(&mut reader).await?;
+    let mut remaining_header_bytes = max_header_bytes;
+    let request_line = match read_header_line_limited(&mut reader, &mut remaining_header_bytes).await {
+        Ok(line) => line,
+        Err(e) if is_header_too_large(&e) => {
+            let _ = write_431_header_too_large(reader.get_mut()).await;
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts
         .next()
@@ -157,10 +176,19 @@ pub async fn server_accept_http_proxy(
     let mut headers: Vec<(String, String)> = Vec::new();
     let mut host_header: Option<String> = None;
     let mut proxy_auth: Option<String> = None;
+    let mut saw_end_of_headers = false;
 
     for _ in 0..MAX_HEADER_COUNT {
-        let line = read_crlf_line(&mut reader).await?;
+        let line = match read_header_line_limited(&mut reader, &mut remaining_header_bytes).await {
+            Ok(line) => line,
+            Err(e) if is_header_too_large(&e) => {
+                let _ = write_431_header_too_large(reader.get_mut()).await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
         if line.is_empty() {
+            saw_end_of_headers = true;
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -175,6 +203,13 @@ pub async fn server_accept_http_proxy(
             }
         }
     }
+    if !saw_end_of_headers {
+        let _ = write_431_header_too_large(reader.get_mut()).await;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "http: request header too large",
+        ));
+    }
 
     let mut authed_user = None;
     if let Some(auth) = authenticator {
@@ -185,11 +220,12 @@ pub async fn server_accept_http_proxy(
         match verified {
             Some((u, _)) => authed_user = Some(u),
             None => {
+                // `a9dd132`: comma-separated auth-param syntax per RFC 7235 / RFC 7617.
                 let _ = reader
                     .get_mut()
                     .write_all(
                         b"HTTP/1.1 407 Proxy Authentication Required\r\n\
-                          Proxy-Authenticate: Basic realm=\"Proxy\"\r\n\
+                          Proxy-Authenticate: Basic realm=\"sing-box\", charset=\"UTF-8\"\r\n\
                           Content-Length: 0\r\n\r\n",
                     )
                     .await;
@@ -306,9 +342,24 @@ fn parse_http_status_code(status_line: &str) -> io::Result<u16> {
 }
 
 async fn read_crlf_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> io::Result<String> {
+    let mut budget = MAX_HEADER_LINE;
+    read_header_line_limited(reader, &mut budget).await
+}
+
+async fn read_header_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    remaining_budget: &mut usize,
+) -> io::Result<String> {
+    if *remaining_budget == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "http: request header too large",
+        ));
+    }
+    let cap = (*remaining_budget).min(MAX_HEADER_LINE) + 1;
     let mut line = Vec::new();
     let n = (&mut *reader)
-        .take(MAX_HEADER_LINE as u64)
+        .take(cap as u64)
         .read_until(b'\n', &mut line)
         .await?;
     if n == 0 {
@@ -317,13 +368,37 @@ async fn read_crlf_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> i
             "unexpected EOF reading HTTP header line",
         ));
     }
-    if line.ends_with(b"\n") {
+    if !line.ends_with(b"\n") || n > *remaining_budget {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "http: request header too large",
+        ));
+    }
+    *remaining_budget -= n;
+    line.pop();
+    if line.ends_with(b"\r") {
         line.pop();
-        if line.ends_with(b"\r") {
-            line.pop();
-        }
     }
     String::from_utf8(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn is_header_too_large(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::InvalidData
+        && err.to_string().contains("http: request header too large")
+}
+
+async fn write_431_header_too_large<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+) -> io::Result<()> {
+    writer
+        .write_all(
+            b"HTTP/1.1 431 Request Header Fields Too Large\r\n\
+              Content-Type: text/plain; charset=utf-8\r\n\
+              Connection: close\r\n\r\n\
+              431 Request Header Fields Too Large",
+        )
+        .await?;
+    writer.flush().await
 }
 
 #[cfg(test)]
@@ -395,5 +470,45 @@ mod tests {
         s.read_exact(&mut out).await.unwrap();
         assert_eq!(&out, b"pong");
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_http_proxy_header_limit_431_and_407_challenge_syntax() {
+        // 1) Exceed header size limit (`df90200`) -> 431 Request Header Fields Too Large
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            server_accept_http_proxy_with_limit(Box::new(server), None, 64).await
+        });
+        client
+            .write_all(
+                b"CONNECT example.com:443 HTTP/1.1\r\n\
+                  Host: example.com:443\r\n\
+                  X-Oversized: 0123456789abcdef0123456789abcdef\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        assert!(server_task.await.unwrap().is_err());
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+
+        // 2) Missing auth (`a9dd132`) -> comma-separated `Basic realm="sing-box", charset="UTF-8"`
+        let auth = Authenticator::new([AuthUser {
+            username: "u".to_string(),
+            password: "p".to_string(),
+        }]);
+        let (mut client2, server2) = tokio::io::duplex(4096);
+        let server_task2 =
+            tokio::spawn(async move { server_accept_http_proxy(Box::new(server2), Some(&auth)).await });
+        client2
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(server_task2.await.unwrap().is_err());
+        let mut resp2 = Vec::new();
+        client2.read_to_end(&mut resp2).await.unwrap();
+        let resp2_str = String::from_utf8_lossy(&resp2);
+        assert!(resp2_str.contains("Proxy-Authenticate: Basic realm=\"sing-box\", charset=\"UTF-8\"\r\n"));
     }
 }

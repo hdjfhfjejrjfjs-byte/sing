@@ -18,6 +18,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::mpsc;
 
 pub const DEFAULT_FALLBACK_DELAY: Duration = Duration::from_millis(300);
+pub const ERR_PACKET_TOO_BIG: &str = "packet too big";
+
+/// Constructs an MTU/datagram oversize error (`network.ErrPacketTooBig`, `8badbba`).
+pub fn err_packet_too_big() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, ERR_PACKET_TOO_BIG)
+}
+
+/// Returns `true` if `err` represents `ErrPacketTooBig` (`8badbba`).
+pub fn is_packet_too_big(err: &io::Error) -> bool {
+    err.to_string().contains(ERR_PACKET_TOO_BIG)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NetworkProtocol {
@@ -175,6 +186,58 @@ pub trait Dialer: Send + Sync + 'static {
         cancel: &CancelToken,
         destination: &Socksaddr,
     ) -> io::Result<ArcPacketConn>;
+}
+
+/// Sequential address dialer (`network.DialSerial` parity + `52b6d87` empty-slice guard).
+pub async fn dial_serial<D: Dialer + ?Sized>(
+    dialer: &D,
+    cancel: &CancelToken,
+    addresses: &[IpAddr],
+    port: u16,
+) -> io::Result<BoxStream> {
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "network: no destination addresses",
+        ));
+    }
+    let mut last_err = None;
+    for &ip in addresses {
+        match dialer
+            .dial_stream(cancel, &Socksaddr::from_ip(ip, port))
+            .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("all serial dial attempts failed")))
+}
+
+/// Sequential UDP packet listener (`network.ListenSerial` parity + `52b6d87` empty-slice guard).
+pub async fn listen_serial<D: Dialer + ?Sized>(
+    dialer: &D,
+    cancel: &CancelToken,
+    addresses: &[IpAddr],
+    port: u16,
+) -> io::Result<(ArcPacketConn, IpAddr)> {
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "network: no destination addresses",
+        ));
+    }
+    let mut last_err = None;
+    for &ip in addresses {
+        match dialer
+            .listen_packet(cancel, &Socksaddr::from_ip(ip, port))
+            .await
+        {
+            Ok(conn) => return Ok((conn, ip)),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("all serial listen attempts failed")))
 }
 
 /// Happy Eyeballs (RFC 8305) staggered dual-stack dialer (`network.DialParallel` parity),
@@ -666,7 +729,7 @@ pub trait UdpSessionHandler: Send + Sync + 'static {
 struct NatSessionEntry {
     tx: mpsc::Sender<(PacketBuf, Socksaddr)>,
     cancel: CancelToken,
-    last_seen: Mutex<Instant>,
+    last_seen: Arc<Mutex<Instant>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -674,6 +737,7 @@ struct NatSessionConn {
     source: Socksaddr,
     rx: tokio::sync::Mutex<mpsc::Receiver<(PacketBuf, Socksaddr)>>,
     writer: Arc<dyn UdpNatWriter>,
+    last_seen: Arc<Mutex<Instant>>,
     closed: Arc<AtomicBool>,
     cancel: CancelToken,
 }
@@ -705,10 +769,13 @@ impl AsyncPacketConn for NatSessionConn {
         if self.closed.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "udp nat closed"));
         }
-        // Outbound reply back to original `self.source` from `source_remote`!
+        // Outbound reply back to original `self.source` from `source_remote`;
+        // refresh session expiry on successful replies (`879f831`)!
         self.writer
             .write_return_packet(packet, source_remote, &self.source)
-            .await
+            .await?;
+        *self.last_seen.lock() = Instant::now();
+        Ok(())
     }
 
     fn local_addr(&self) -> io::Result<Socksaddr> {
@@ -775,10 +842,11 @@ impl UdpNatService {
                 let (tx, rx) = mpsc::channel(64);
                 let session_cancel = self.parent_cancel.child();
                 let closed = Arc::new(AtomicBool::new(false));
+                let last_seen = Arc::new(Mutex::new(Instant::now()));
                 let entry = Arc::new(NatSessionEntry {
                     tx,
                     cancel: session_cancel.clone(),
-                    last_seen: Mutex::new(Instant::now()),
+                    last_seen: Arc::clone(&last_seen),
                     closed: Arc::clone(&closed),
                 });
                 map.insert(key, Arc::clone(&entry));
@@ -787,6 +855,7 @@ impl UdpNatService {
                     source: source.clone(),
                     rx: tokio::sync::Mutex::new(rx),
                     writer,
+                    last_seen,
                     closed,
                     cancel: session_cancel.clone(),
                 });
@@ -934,5 +1003,66 @@ mod tests {
         assert!(tok.is_cancelled());
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(75) && elapsed < Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn test_udp_nat_refreshes_session_on_replies_879f831() {
+        struct NoopReturnWriter;
+        #[async_trait]
+        impl UdpNatWriter for NoopReturnWriter {
+            async fn write_return_packet(
+                &self,
+                _packet: PacketBuf,
+                _source: &Socksaddr,
+                _destination: &Socksaddr,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct CapturingHandler(tokio::sync::mpsc::Sender<(CancelToken, ArcPacketConn)>);
+        #[async_trait]
+        impl UdpSessionHandler for CapturingHandler {
+            async fn on_new_udp_session(
+                &self,
+                cancel: CancelToken,
+                conn: ArcPacketConn,
+                _source: Socksaddr,
+                _initial_destination: Socksaddr,
+            ) {
+                let _ = self.0.send((cancel, conn)).await;
+            }
+        }
+
+        let parent = CancelToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let nat = UdpNatService::new(
+            parent,
+            Duration::from_millis(80),
+            Arc::new(CapturingHandler(tx)),
+        );
+        nat.feed_packet(
+            PacketBuf::from(&b"req"[..]),
+            Socksaddr::parse("127.0.0.1:54321"),
+            Socksaddr::parse("1.1.1.1:53"),
+            Arc::new(NoopReturnWriter),
+        );
+        let (session_cancel, conn) = rx.recv().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Reply refreshes `last_seen`, keeping the session alive past the original 80ms!
+        conn.write_packet(
+            PacketBuf::from(&b"resp"[..]),
+            &Socksaddr::parse("1.1.1.1:53"),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        nat.purge_expired();
+        assert!(!session_cancel.is_cancelled());
+
+        // After another >80ms without activity, purge_expired evicts the session.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        nat.purge_expired();
+        assert!(session_cancel.is_cancelled());
     }
 }

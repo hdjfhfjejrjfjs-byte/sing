@@ -370,8 +370,8 @@ impl SuccinctSet {
             return Err("EOF".to_string());
         }
         let mut leaves = Vec::with_capacity(leaves_len);
-        for chunk in data[pos..pos + leaves_bytes].chunks_exact(8) {
-            leaves.push(u64::from_be_bytes(chunk.try_into().unwrap()));
+        for &chunk in data[pos..pos + leaves_bytes].as_chunks::<8>().0 {
+            leaves.push(u64::from_be_bytes(chunk));
         }
         cursor.set_position((pos + leaves_bytes) as u64);
 
@@ -387,8 +387,8 @@ impl SuccinctSet {
             return Err("EOF".to_string());
         }
         let mut label_bitmap = Vec::with_capacity(bm_len);
-        for chunk in data[pos..pos + bm_bytes].chunks_exact(8) {
-            label_bitmap.push(u64::from_be_bytes(chunk.try_into().unwrap()));
+        for &chunk in data[pos..pos + bm_bytes].as_chunks::<8>().0 {
+            label_bitmap.push(u64::from_be_bytes(chunk));
         }
         cursor.set_position((pos + bm_bytes) as u64);
 
